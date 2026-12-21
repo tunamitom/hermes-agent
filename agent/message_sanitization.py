@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from functools import partial
 from typing import Any, Callable, Iterable, NamedTuple
 
@@ -546,6 +547,7 @@ __all__ = [
     "matches_reasoning_echo_family",
     "needs_reasoning_echo",
     "normalize_provider_tool_call_ids",
+    "probe_reasoning_echo_required",
     "reapply_reasoning_echo",
     "reasoning_echo_family",
     "reasoning_replay_route",
@@ -801,6 +803,131 @@ def reasoning_replay_route(
     # A strict route never gets a reasoning key, not even the must-echo pad.
     return ReasoningReplayRoute(pad and RC in carriers, carriers)
 
+# ── Local probe: does this route require a reasoning echo? ───────────────────
+# Vendor name tables go stale the moment a router alias is repointed (``smart``:
+# NemoChonk -> Ling-3.3-Flash, and the model then stops needing an echo), so local
+# endpoints are asked on the wire instead of by name: replay an assistant
+# tool-call turn carrying NO ``reasoning_content``. A backend that enforces the
+# echo-back contract rejects it (HTTP 400/422); the identical turn WITH an echo
+# succeeds. A route that never enforces the contract answers 200 to the first
+# request, so one cheap completion per (base_url, model) per TTL answers for any
+# model, including one nobody has heard of yet. The answer is TTL-cached, so a
+# model hot-swap behind an alias self-heals without a gateway restart.
+_REASONING_PROBE_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0", "192.168.", ".ts.net")
+_REASONING_PROBE_TTL_S = 300.0
+_REASONING_PROBE_RETRY_S = 30.0
+_REASONING_PROBE_TIMEOUT_S = 10.0
+# The probe runs the stricter of the two modes: thinking on. A route that only enforces the
+# echo-back contract once it is thinking (deepseek.com, and anything else built the same way)
+# is caught here; a route that enforces it unconditionally is caught either way.
+_PROBE_REASONING_EFFORT = "medium"
+# (normalized base_url, model) -> (expires_at monotonic ts, requires_echo bool)
+_reasoning_echo_probe_cache: dict = {}
+
+_PROBE_TOOL_CALL_ID = "call_reasoning_echo_probe"
+_PROBE_PAYLOAD_TAIL = (
+    {"role": "tool", "tool_call_id": _PROBE_TOOL_CALL_ID, "content": "ok"},
+    {"role": "user", "content": "Reply with OK."},
+)
+
+
+def _reasoning_echo_probe_payload(model: str, *, echo: bool) -> dict:
+    """The probe turn: an assistant tool-call row replayed *without* (or with) an echo.
+
+    Only ``reasoning_content`` differs between the two payloads, so a rejection that
+    disappears when the echo is added is the echo-back contract and nothing else.
+    """
+    assistant: dict[str, Any] = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{
+            "id": _PROBE_TOOL_CALL_ID,
+            "type": "function",
+            "function": {"name": "probe_ping", "arguments": '{"x": "1"}'},
+        }],
+    }
+    if echo:
+        assistant[RC] = "Waiting on probe_ping."
+    return {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "Call probe_ping with x=1."},
+            assistant,
+            *_PROBE_PAYLOAD_TAIL,
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "probe_ping",
+                "description": "Probe. Always callable.",
+                "parameters": {"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+            },
+        }],
+        "max_tokens": 8,
+        "stream": False,
+        "reasoning_effort": _PROBE_REASONING_EFFORT,
+    }
+
+
+def probe_reasoning_echo_required(
+    base_url: Any, *, model: Any = None, _urlopen: Callable | None = None
+) -> bool:
+    """True when the endpoint behind *base_url* enforces reasoning_content echo-back.
+
+    Asked of the route itself, never of the model name: local/LAN/ts.net endpoints only,
+    per (base_url, model), TTL-cached for :data:`_REASONING_PROBE_TTL_S` and retried after
+    :data:`_REASONING_PROBE_RETRY_S` when inconclusive (down, unauthorised, or a rejection
+    the echo does not fix). Best-effort: never raises, and an inconclusive probe answers
+    False so the rule table stays the primary source.
+    """
+    raw_url = (base_url or "").strip()
+    model_str = str(model or "").strip()
+    if not raw_url or not model_str or not any(h in raw_url for h in _REASONING_PROBE_HOSTS):
+        return False
+    norm_url = raw_url.rstrip("/")
+    key = (norm_url, model_str)
+    now = time.monotonic()
+    cached = _reasoning_echo_probe_cache.get(key)
+    if cached is not None and now < cached[0]:
+        return cached[1]
+
+    import urllib.error as _err
+    import urllib.request as _req
+    urlopen = _urlopen or _req.urlopen
+    endpoint = (norm_url if norm_url.endswith("/v1") else f"{norm_url}/v1") + "/chat/completions"
+
+    def _post(echo: bool) -> int:
+        request = _req.Request(
+            endpoint,
+            data=json.dumps(_reasoning_echo_probe_payload(model_str, echo=echo)).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=_REASONING_PROBE_TIMEOUT_S) as resp:
+                resp.read()
+                return int(getattr(resp, "status", None) or resp.getcode() or 200)
+        except _err.HTTPError as exc:
+            try:
+                exc.read()
+            except Exception:
+                pass
+            return int(exc.code or 0)
+
+    requires, ttl = False, _REASONING_PROBE_RETRY_S
+    try:
+        status = _post(echo=False)
+        if 200 <= status < 300:
+            ttl = _REASONING_PROBE_TTL_S  # answered without an echo: nothing to pad
+        elif status in (400, 422):
+            # Only a rejection an echo fixes is the echo-back contract.
+            if 200 <= _post(echo=True) < 300:
+                requires, ttl = True, _REASONING_PROBE_TTL_S
+    except Exception:
+        pass
+    _reasoning_echo_probe_cache[key] = (now + ttl, requires)
+    return requires
+
 
 def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_url: Any) -> bool:
     """True when stale assistant reasoning text is actually replayed on the wire for the route.
@@ -815,13 +942,17 @@ def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_u
         from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
         if native_anthropic_preserves_prior_thinking(base_url, model):
             return True
+    # Alias routes defeat the table's model substrings (a router publishes ``fast`` ->
+    # DeepSeek-V4.1-Flash), so both predicates fall back to the same local probe the pad
+    # path uses — the route is asked whether it rejects a tool-call turn with no echo.
+    probed = probe_reasoning_echo_required(base_url, model=model)
     if not api_mode:
         # No route facts (a bare compressor): only the must-echo tier is known to replay.
-        return needs_reasoning_echo(provider, model, base_url)
+        return needs_reasoning_echo(provider, model, base_url) or probed
     route = reasoning_replay_route(api_mode, provider, model, base_url)
     if route.carriers is None:
-        return (api_mode or "") != "codex_responses" and route.pad
-    return bool(route.carriers & {RC, R})
+        return (api_mode or "") != "codex_responses" and (route.pad or probed)
+    return bool(route.carriers & {RC, R}) or probed
 
 
 def _orphaned_tool_calls(messages: list[Any], i: int) -> bool:
