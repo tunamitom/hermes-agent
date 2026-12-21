@@ -993,11 +993,39 @@ _PATH_MENTION_RE = re.compile(r"(?:/|~/?|[A-Za-z]:\\)[^\s`'\")\]}<>]+")
 _MEDIA_DIRECTIVE_RE = re.compile(r"MEDIA:\S+")
 
 
+_INLINE_BASE64_DATA_URL_RE = re.compile(
+    r"data:(?:image|audio|video)/[A-Za-z0-9.+-]+"
+    r"(?:;[A-Za-z0-9!#$&^_.+-]+=[^;,\s\"'<>]+)*;base64,"
+    r"[A-Za-z0-9+/=_%-]+",
+    re.IGNORECASE,
+)
+
+
 def _redact_compaction_text(text: Any) -> str:
-    """Redact text that crosses a compaction summary boundary (strict mode).
+    """Strictly redact compaction text without altering embedded binary media data URLs.
+
     ``force=True`` overrides ``security.redact_secrets: false``; URL credentials are redacted too, since
-    summaries persist and re-enter every later prompt."""
-    return redact_derived_text(text)
+    summaries persist and re-enter every later prompt. Binary media (image/audio/video) base64 payloads
+    are opaque bytes, not text secrets: a credential-shaped substring must never be masked inside one.
+    Non-media data URLs (e.g. ``data:text/plain;base64,...``) remain subject to redaction.
+    """
+    if not isinstance(text, str) or "data:" not in text.lower():
+        return redact_derived_text(text)
+
+    data_urls: list[str] = []
+    placeholder = "HERMES_COMPACTION_DATA_URL"
+    while f"__{placeholder}_" in text:
+        placeholder = f"_{placeholder}_"
+
+    def _preserve_data_url(match: re.Match[str]) -> str:
+        data_urls.append(match.group(0))
+        return f"__{placeholder}_{len(data_urls) - 1}__"
+
+    protected = _INLINE_BASE64_DATA_URL_RE.sub(_preserve_data_url, text)
+    redacted = redact_derived_text(protected)
+    for index, data_url in enumerate(data_urls):
+        redacted = redacted.replace(f"__{placeholder}_{index}__", data_url)
+    return redacted
 
 
 def _dedupe_append(items: list[str], value: str, *, limit: int) -> None:
