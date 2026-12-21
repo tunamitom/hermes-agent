@@ -527,6 +527,10 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         # has to cover the gap left by a landed message. 0 restores a call per intermediate send.
         self._telegram_typing_retrigger_interval: float = self._coerce_float_extra(
             "typing_retrigger_min_interval_seconds", 2.0, min_value=0.0, max_value=30.0)
+        # Track messages that received a busy reaction (steer/queue/interrupt),
+        # keyed by (chat_id, thread_id) so completing a turn in one chat/topic
+        # never wipes active busy reactions in another chat/topic.
+        self._pending_busy_reactions: dict[tuple[str, str], set[tuple[str, str]]] = {}
         # Buffer album/photo bursts into a single MessageEvent instead of self-interrupting turns.
         self._media_batch_delay_seconds = env_float("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", 0.8)
         self._pending_photo_batches: dict[str, MessageEvent] = {}
@@ -6509,6 +6513,44 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     # -- Message reactions (processing lifecycle) --
 
+    @staticmethod
+    def _reaction_emoji(env_var: str, default: str) -> str:
+        """Return a reaction emoji from env, falling back to *default*.
+
+        If the env var is set to an empty string the caller should clear
+        (or skip) the reaction instead of applying a default.
+        """
+        val = os.getenv(env_var)
+        return val if val is not None else default
+
+    def _resolve_reaction_emoji(self, extra_key: str, env_var: str, default: str) -> str:
+        """Resolve a reaction emoji with multiplex profile isolation.
+
+        Precedence matches ``_reactions_enabled``: scoped env var -> per-profile
+        ``self.config.extra[extra_key]`` -> *default*. Empty string is preserved
+        verbatim (both in env and in YAML extra) so an operator can explicitly
+        clear/disable a reaction without falling back to the default.
+        """
+        # Scoped read with the default-profile startup fallback: a bare
+        # ``agent.secret_scope.get_secret`` RAISES UnscopedSecretError for the launch
+        # profile under multiplexing, which killed every reaction hook (the reaction
+        # vanished with "could not read this profile's TELEGRAM_REACTION_*" in the log).
+        from gateway.platforms._shared import get_scoped_secret as _get_scoped_secret
+
+        env_val = _get_scoped_secret(env_var, None)
+        if env_val is not None:
+            return str(env_val)
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        if extra_key in extra and extra[extra_key] is not None:
+            return str(extra[extra_key])
+        return default
+
+    @staticmethod
+    def _busy_reaction_scope(event: MessageEvent) -> tuple[str, str]:
+        chat_id = str(getattr(event.source, "chat_id", None) or "")
+        thread_id = str(getattr(event.source, "thread_id", None) or "")
+        return (chat_id, thread_id)
+
     def _reactions_enabled(self) -> bool:
         """Reactions: scoped ``TELEGRAM_REACTIONS`` → ``extra.reactions`` (YAML, per profile) → off.
 
@@ -6546,7 +6588,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         chat_id = getattr(event.source, "chat_id", None)
         message_id = getattr(event, "message_id", None)
         if chat_id and message_id:
-            await self._set_reaction(chat_id, message_id, "\U0001f440")
+            emoji = self._resolve_reaction_emoji("reaction_start", "TELEGRAM_REACTION_START", "\U0001f440")
+            if emoji:  # empty string = skip reaction entirely
+                await self._set_reaction(chat_id, message_id, emoji)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
         """Swap the in-progress reaction for a final success/failure reaction (set_message_reaction
@@ -6559,9 +6603,57 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             return
         if outcome == ProcessingOutcome.CANCELLED:
             await self._clear_reactions(chat_id, message_id)
+        elif outcome == ProcessingOutcome.SUCCESS:
+            emoji = self._resolve_reaction_emoji("reaction_success", "TELEGRAM_REACTION_SUCCESS", "\U0001f44d")
+            if emoji:  # empty string = clear reactions (ack → no reaction)
+                await self._set_reaction(chat_id, message_id, emoji)
+            else:
+                await self._clear_reactions(chat_id, message_id)
         else:
-            await self._set_reaction(chat_id, message_id, "\U0001f44d" if outcome == ProcessingOutcome.SUCCESS else "\U0001f44e")
+            emoji = self._resolve_reaction_emoji("reaction_failure", "TELEGRAM_REACTION_FAILURE", "\U0001f44e")
+            if emoji:
+                await self._set_reaction(chat_id, message_id, emoji)
+            else:
+                await self._clear_reactions(chat_id, message_id)
 
+        # Pop ONLY this chat/topic's pending busy reactions BEFORE awaiting so:
+        # 1) finishing Chat B never clears Chat A's active busy reactions, and
+        # 2) new follow-ups arriving mid-await aren't dropped by a trailing .clear().
+        scope_key = self._busy_reaction_scope(event)
+        pending = self._pending_busy_reactions.pop(scope_key, None)
+        if pending:
+            for bc, bm in list(pending):
+                await self._clear_reactions(bc, bm)
+
+    async def on_busy_received(self, event: MessageEvent, mode: str) -> bool:
+        """Hook called when a follow-up message arrives while the agent is busy.
+
+        Sets a reaction emoji based on the busy mode and tracks it for cleanup
+        when the current run completes.
+        """
+        if not self._reactions_enabled():
+            return False
+        chat_id = getattr(event.source, "chat_id", None)
+        message_id = getattr(event, "message_id", None)
+        if not (chat_id and message_id):
+            return False
+        # Mode-specific emoji: steer → 🤔, queue → 👀, interrupt → ⚡
+        _mode_map = {
+            "steer": ("reaction_steered", "TELEGRAM_REACTION_STEERED", "\U0001F914"),
+            "queue": ("reaction_queued", "TELEGRAM_REACTION_QUEUED", "\U0001F440"),
+            "interrupt": ("reaction_interrupted", "TELEGRAM_REACTION_INTERRUPTED", "\u26A1"),
+        }
+        spec = _mode_map.get(mode)
+        if spec:
+            emoji = self._resolve_reaction_emoji(*spec)
+        else:
+            emoji = "\U0001F440"  # fallback: 👀
+        if not emoji:
+            return False
+        if await self._set_reaction(chat_id, message_id, emoji):
+            scope_key = self._busy_reaction_scope(event)
+            self._pending_busy_reactions.setdefault(scope_key, set()).add((str(chat_id), str(message_id)))
+        return True  # suppress default text ack — reaction is the feedback
 
 # -- Plugin registration glue: register(ctx) plus the hook implementations (adapter factory, YAML→env/extra
 # config, setup wizard, standalone sender).
@@ -6647,6 +6739,24 @@ def _apply_yaml_config(yaml_cfg: dict, telegram_cfg: dict) -> dict | None:
         ("ignored_threads", "TELEGRAM_IGNORED_THREADS", True)):
         _bridge_gate(key, env, telegram_cfg.get(key), seed_extra=seed)
     _bridge_lower("reactions", "TELEGRAM_REACTIONS")
+    # Customizable reaction emojis (local patch): seed PlatformConfig.extra
+    # (for multiplex profile isolation) and bridge to TELEGRAM_REACTION_* env vars.
+    # Accept both past-tense YAML keys (reaction_steered/queued/interrupted) and
+    # legacy verb forms (reaction_steer/queue/interrupt).
+    for _canon_key, _aliases, _renv in (
+        ("reaction_start", ("reaction_start",), "TELEGRAM_REACTION_START"),
+        ("reaction_success", ("reaction_success",), "TELEGRAM_REACTION_SUCCESS"),
+        ("reaction_failure", ("reaction_failure",), "TELEGRAM_REACTION_FAILURE"),
+        ("reaction_steered", ("reaction_steered", "reaction_steer"), "TELEGRAM_REACTION_STEERED"),
+        ("reaction_queued", ("reaction_queued", "reaction_queue"), "TELEGRAM_REACTION_QUEUED"),
+        ("reaction_interrupted", ("reaction_interrupted", "reaction_interrupt"), "TELEGRAM_REACTION_INTERRUPTED"),
+    ):
+        for _rkey in _aliases:
+            if _rkey in telegram_cfg and telegram_cfg[_rkey] is not None:
+                _rval = str(telegram_cfg[_rkey])
+                extras.setdefault(_canon_key, _rval)
+                _set_env(_renv, _rval)
+                break
     if "proxy_url" in telegram_cfg:
         # Seeded into extra so ``_build_ptb_requests`` keeps a secondary's route without the env bridge.
         extras.setdefault("proxy_url", str(telegram_cfg["proxy_url"]).strip())
