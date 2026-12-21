@@ -954,6 +954,7 @@ class GatewaySessionCommandsMixin:
             compacted_id = session_entry.session_id  # the persist below moves it to a rotation's child
             adopted = await self._persist_manual_compression(
                 tmp_agent, session_entry, source, result.after_messages,
+                after_tokens=result.after_tokens,
                 touch_activity=compaction_persists_session_activity(tmp_agent, trigger))
             if not adopted:
                 return ManualCompressionOutcome(reply_text, "noop")
@@ -1017,15 +1018,18 @@ class GatewaySessionCommandsMixin:
         tmp_agent._end_session_on_close = False
         return tmp_agent
 
-    async def _persist_manual_compression(self, tmp_agent, session_entry, source, compressed, *, touch_activity=True) -> bool:
+    async def _persist_manual_compression(self, tmp_agent, session_entry, source, compressed,
+                                          after_tokens: int = 0, *, touch_activity=True) -> bool:
         """Commit a manual /compress result to the session store.  Rotation (new continuation id)
         makes the NEW session durable (already published, else rewritten) so the original stays searchable;
         persist BEFORE repointing so a failed write is fatal and old history stays reachable.
         In-place compaction already archived + inserted rows, and a rewrite would DELETE the
         archive; an unchanged id without in-place means rotation FAILED.
+        ``after_tokens`` is the post-compression request-size estimate the reply quotes — storing
+        it (not 0) keeps the kanban usage pill showing the real context window until the next
+        live turn overwrites it with actual API usage.
         Returns True when adopted/committed, False when an attached route moved on mid-summary."""
         from gateway.session_detached import detached_route_of
-
         new_session_id, sessions = tmp_agent.session_id, self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         detached = detached_route_of(source) is not None
         if new_session_id != session_entry.session_id:
@@ -1058,7 +1062,9 @@ class GatewaySessionCommandsMixin:
                 "Manual /compress: session rotation did not occur (session_id unchanged) and in-place "
                 "mode is off — preserving original transcript instead of overwriting it (#44794).")
         if not detached:
-            await sessions.update_session(session_entry.session_key, last_prompt_tokens=0, touch_activity=touch_activity,
+            await sessions.update_session(session_entry.session_key,
+                                          last_prompt_tokens=max(int(after_tokens or 0), 0),
+                                          touch_activity=touch_activity,
                                           expected_session_id=session_entry.session_id)
         return True
 

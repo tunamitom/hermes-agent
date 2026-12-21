@@ -1849,3 +1849,87 @@ def normalize_scope(scope: str | Path | None) -> str | None:
     """
     return hermes_home_key(scope) if scope is not None else None
 
+
+_NETWORK_ENV_VALUES: dict[str, str] = {}
+_NETWORK_ENV_SECRET_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASS", "_COOKIE", "_CREDENTIAL")
+
+
+def _strip_env_quotes(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _is_shared_topology_key(name: str) -> bool:
+    upper = name.upper()
+    return not any(upper.endswith(sfx) for sfx in _NETWORK_ENV_SECRET_SUFFIXES)
+
+
+def _load_network_env() -> None:
+    """Load shared network env vars from ~/.hermes/network.env.
+
+    Parses ``KEY=value`` lines (skipping comments and blank lines) and
+    injects them into ``os.environ``.  Variables that are already set in
+    the environment are NOT overridden — this preserves explicit
+    per-profile or per-invocation overrides.
+
+    Called early in ``start_gateway()`` so that downstream code
+    (config.yaml ``${VAR}`` expansion, skills, terminal subprocesses)
+    can reference hostnames like ``$BLACKBOX_HOST`` without manual
+    sourcing.
+
+    For profiles, ``get_hermes_home()`` returns the profile directory
+    (e.g. ``~/.hermes/profiles/tifa/``).  We also check the shared
+    ``~/.hermes/network.env`` as a fallback so that all profiles
+    inherit the same network configuration.
+    """
+    paths = [get_hermes_home() / "network.env"]
+    # Also check the shared ~/.hermes/ path when running under a profile
+    # (profile's get_hermes_home() != ~/.hermes/).
+    shared = Path.home() / ".hermes" / "network.env"
+    if shared not in paths:
+        paths.append(shared)
+    values: dict[str, str] = {}
+    for env_path in paths:
+        if not env_path.is_file():
+            continue
+        try:
+            with open(env_path, encoding="utf-8-sig") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    if "=" not in line:
+                        continue
+                    key, _, value = line.partition("=")
+                    key = key.strip()
+                    value = _strip_env_quotes(value.strip())
+                    if not key:
+                        continue
+                    # Mirror the set-if-unset precedence into the recorded map so
+                    # a profile's own network.env beats the shared one here too.
+                    values.setdefault(key, value)
+                    if key not in os.environ:
+                        os.environ[key] = value
+        except Exception:
+            # Best-effort — don't crash gateway startup over network env.
+            pass
+    global _NETWORK_ENV_VALUES
+    _NETWORK_ENV_VALUES = values
+
+
+def network_env_values() -> dict[str, str]:
+    """Non-secret host-topology key/values parsed from ``network.env``.
+
+    Exposed for per-profile secret scopes: a served profile's scope holds only
+    that profile's own ``.env``, and a scope miss fails closed, so without this
+    shared topology refs (e.g. ``${TURIN_HOST}``) would stay literal in routed
+    profiles. Credential-named keys (``*_KEY``, ``*_TOKEN``, ``*_SECRET``, etc.)
+    are excluded here so machine-level API keys never leak across profile scopes.
+    """
+    return {k: v for k, v in _NETWORK_ENV_VALUES.items() if _is_shared_topology_key(k)}
+
+
+# Load network env at import time so config.yaml ${VAR} expansion works
+# even when called outside the gateway (e.g. CLI, child process spawner).
+_load_network_env()

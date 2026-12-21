@@ -319,6 +319,35 @@ class GatewayTurnPrepareMixin:
             self._rehydrate_session_model_override(skey)
         _override_state = self._peek_session_state(skey) if skey else None
         override = _override_state.conversation.model_override if _override_state else None
+        # Check session_models.json (written by the kanban app's model selector).
+        # Applies when no in-memory /model override exists, OR when the file entry's
+        # updatedAt is strictly newer than when the current in-memory override was
+        # first observed (last-writer-wins so /model does not permanently shadow the
+        # kanban dropdown until gateway restart).
+        _file_override: Optional[dict[str, str]] = None
+        if skey:
+            _mem_seen = getattr(self, "_seen_mem_override_ts", None)
+            if _mem_seen is None:
+                _mem_seen = {}
+                try:
+                    self._seen_mem_override_ts = _mem_seen
+                except Exception:
+                    pass
+            _file_candidate, _file_updated_ms = self._load_session_models_file_entry(skey)
+            if not override:
+                _mem_seen.pop(skey, None)
+                if _file_candidate:
+                    override = _file_override = _file_candidate
+            else:
+                _prev = _mem_seen.get(skey)
+                _oid = id(override)
+                if _prev is None or _prev[0] != _oid:
+                    _seen_ms = int(time.time() * 1000)
+                    _mem_seen[skey] = (_oid, _seen_ms)
+                else:
+                    _seen_ms = _prev[1]
+                if _file_candidate and _file_updated_ms > _seen_ms:
+                    override = _file_override = _file_candidate
         managed_oauth = _session_override_uses_managed_oauth(override)
         if override:
             override_model = override.get("model", model)
@@ -345,7 +374,16 @@ class GatewayTurnPrepareMixin:
             try:
                 runtime_kwargs = _resolve_session_override_runtime(override, managed_oauth=managed_oauth)
             except Exception as exc:
-                if managed_oauth and override_runtime.get("api_key"):
+                if _file_override is not None and override.get("base_url"):
+                    # Self-contained kanban file entry: it names its own endpoint beside the
+                    # model (router-over-LAN, no credentials), so config-side provider lookup is
+                    # neither needed nor possible. Layering is safe here — _apply_session_model_override
+                    # writes the entry's base_url to the runtime, never the default provider's.
+                    logger.debug(
+                        "Kanban file override provider %s not config-resolved (%s); layering entry endpoint %s",
+                        override["provider"], exc, override["base_url"],
+                    )
+                elif managed_oauth and override_runtime.get("api_key"):
                     # The auth store cannot vouch for a newer bearer: keep the session's last-known one
                     # (pre-refresh behaviour) rather than silently moving the session off its route.
                     logger.warning("Session /model override %s: auth store did not resolve (%s); keeping the "
@@ -353,12 +391,13 @@ class GatewayTurnPrepareMixin:
                     if override_runtime.get("credential_pool") is None:
                         override_runtime["credential_pool"] = _credential_pool_for_provider(override.get("provider"), override_model, override.get("base_url"))
                     return _recover_or_remember_model(self, skey, override_model), override_runtime
-                # Layering the override on the default runtime sent its model to the default provider's
-                # endpoint (openai-codex on the Nous URL). Run this turn on the whole default route and say
-                # so; the persisted override is kept, so the next turn retries it.
-                logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc,
-                               exc_info=True)
-                unavailable_override, override = override, None
+                else:
+                    # Layering the override on the default runtime sent its model to the default provider's
+                    # endpoint (openai-codex on the Nous URL). Run this turn on the whole default route and say
+                    # so; the persisted override is kept, so the next turn retries it.
+                    logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc,
+                                   exc_info=True)
+                    unavailable_override, override = override, None
             else:
                 if managed_oauth:
                     # A validated session route outranks the channel entirely. Only auth rotates;
@@ -389,7 +428,14 @@ class GatewayTurnPrepareMixin:
         replaced = bool(ch and ch.provider)  # the channel's own provider selected the route, whatever it resolved to
         model, runtime_kwargs = _resolve_channel_runtime(self, source, model, runtime_kwargs, keep_model=fell_back)
         if override and skey and not (fell_back and not replaced):
-            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
+            if _file_override is not None:
+                # File-loaded override (kanban selector): pass directly so _apply_session_model_override
+                # uses it even when a stale in-memory /model override exists, without overwriting memory.
+                model, runtime_kwargs = self._apply_session_model_override(
+                    skey, model, runtime_kwargs, override=_file_override,
+                )
+            else:
+                model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
         # A channel's own provider or the session's /model replaced the route resolution fell back to.
         set_pending_primary_auth_failure(failure_for_route(primary_auth_failure, resolved_route, runtime_kwargs))
         if record_notice:  # with the route the fallback stands in for, kept on the session (#167360)
