@@ -206,11 +206,64 @@ class GatewayAgentCacheMixin:
             session_key, override.get("model"), provider or "",
         )
 
-    def _apply_session_model_override(self, session_key: str, model: str, runtime_kwargs: dict) -> tuple:
+    def _read_session_models_file_cached(self) -> dict[str, Any]:
+        """Read and mtime/size-cache ``<HERMES_HOME>/session_models.json``."""
+        import json as _json
+        from hermes_constants import get_hermes_home
+        _sm_path = get_hermes_home() / "session_models.json"
+        try:
+            st = _sm_path.stat()
+        except OSError:
+            return {}
+        cache = getattr(self, "_session_models_file_cache", None)
+        key = (str(_sm_path), st.st_mtime_ns, st.st_size)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        data = _json.loads(_sm_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            data = {}
+        try:
+            self._session_models_file_cache = (key, data)
+        except Exception:
+            pass
+        return data
+
+    def _load_session_models_file_entry(self, session_key: str) -> tuple[Optional[dict[str, str]], int]:
+        """Return ``(override_dict, updated_at_ms)`` from session_models.json (7d TTL)."""
+        if not session_key:
+            return None, 0
+        try:
+            _data = self._read_session_models_file_cached()
+            _entry = _data.get(session_key)
+            if not isinstance(_entry, dict):
+                return None, 0
+            _updated = int(_entry.get("updatedAt") or 0)
+            if _updated and (time.time() * 1000 - _updated) > 7 * 24 * 60 * 60 * 1000:
+                return None, 0
+            override = {
+                k: _entry[k]
+                for k in ("model", "provider", "base_url", "api_key", "api_mode", "max_tokens")
+                if _entry.get(k)
+            }
+            return (override or None), _updated
+        except Exception:
+            return None, 0
+
+    def _load_session_models_file_override(self, session_key: str) -> Optional[dict[str, str]]:
+        """Read a per-session model override from session_models.json (mtime-cached, 7d TTL)."""
+        override, _ = self._load_session_models_file_entry(session_key)
+        return override
+
+    def _apply_session_model_override(self, session_key: str, model: str, runtime_kwargs: dict,
+                                      override: Optional[dict[str, str]] = None) -> tuple:
         """Apply /model session overrides (precedence over config.yaml defaults; ``None`` fields skipped
-        so partial overrides don't clobber defaults), returning (model, runtime_kwargs)."""
+        so partial overrides don't clobber defaults), returning (model, runtime_kwargs).
+
+        ``override`` supplies the override directly (kanban's session_models.json file fallback);
+        defaults to the in-memory /model override."""
         from gateway.run import _credential_pool_for_provider
-        override = self._session_model_override(session_key)
+        if override is None:
+            override = self._session_model_override(session_key)
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
